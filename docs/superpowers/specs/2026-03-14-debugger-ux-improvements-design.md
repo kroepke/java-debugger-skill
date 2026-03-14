@@ -52,10 +52,10 @@ Each event type uses a distinct prefix (`HIT`, `WATCH`, `ACCESS`, `EXCEPTION`) f
 
 One JSON object per line. No wrapping array. Useful when Claude needs structured data but only cares about eval expressions. Includes locals if `--no-locals` is not set.
 
-To avoid key collisions between locals and eval expressions, the eval format uses two top-level keys:
+Each line includes a `"location"` key for context, plus namespaced `"locals"` and `"eval"` keys to avoid key collisions:
 
 ```json
-{"locals": {"classCount": 257, "representative": 55296}, "eval": {"nfa.lookSetAny().containsWord()": true}}
+{"location": "com.example.CharClassBuilder:42", "locals": {"classCount": 257, "representative": 55296}, "eval": {"nfa.lookSetAny().containsWord()": true}}
 ```
 
 When `--no-locals` is set, the `"locals"` key is omitted. When no `--eval` expressions are provided, the `"eval"` key is omitted.
