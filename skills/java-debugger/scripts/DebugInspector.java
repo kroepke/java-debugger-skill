@@ -60,6 +60,12 @@ public class DebugInspector {
     private boolean countOnly = false;
     private final List<String[]> conditionalBreakpoints = new ArrayList<>(); // [className, line, condition]
 
+    private static final List<String> FRAMEWORK_PREFIXES = List.of(
+        "org.junit", "org.apache.maven", "org.apache.surefire",
+        "org.gradle", "worker.org.gradle", "sun.reflect",
+        "java.lang.reflect", "jdk.internal", "org.testng", "org.assertj"
+    );
+
     // Runtime state
     private Process buildProcess;
     private VirtualMachine vm;
@@ -358,6 +364,15 @@ public class DebugInspector {
                 .map(f -> f.location().declaringType().name() + "." +
                            f.location().method().name() + ":" +
                            f.location().lineNumber())
+                .filter(frame -> {
+                    if (stackFull) return true;
+                    int lastColon = frame.lastIndexOf(':');
+                    String withoutLine = lastColon >= 0 ? frame.substring(0, lastColon) : frame;
+                    int lastDot = withoutLine.lastIndexOf('.');
+                    String className = lastDot >= 0 ? withoutLine.substring(0, lastDot) : withoutLine;
+                    return !isFrameworkFrame(className);
+                })
+                .limit(stackDepth)
                 .collect(Collectors.toList());
             state.put("stack", stack);
         } catch (IncompatibleThreadStateException e) {
@@ -406,6 +421,13 @@ public class DebugInspector {
         }
 
         return state;
+    }
+
+    private boolean isFrameworkFrame(String frameClass) {
+        for (String prefix : FRAMEWORK_PREFIXES) {
+            if (frameClass.startsWith(prefix)) return true;
+        }
+        return false;
     }
 
     // ── Value formatting ───────────────────────────────────────────────
