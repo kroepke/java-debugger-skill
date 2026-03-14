@@ -1,0 +1,9 @@
+{
+  "name": "java-debugger",
+  "version": "0.1.0",
+  "description": "Debug Java code using JDI-based state inspection instead of System.out.println",
+  "author": {
+    "name": "kroepke"
+  },
+  "skills": ["SKILL.md"]
+}

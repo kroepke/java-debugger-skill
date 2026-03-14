@@ -1,0 +1,47 @@
+{
+  "skill_name": "java-debugger",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "I'm working on the debug-testbed project at /home/kroepke/projects/java-sensei/test-projects/debug-testbed. The ScoreAggregatorTest.aggregateShouldNotMutateInputMaps test is failing — it says the input map was modified after calling aggregate(). I don't understand how that's possible since I'm just reading from the maps. Can you debug this and figure out what's going on?",
+      "expected_output": "Claude should use jdb to attach to the test JVM, set a breakpoint inside the aggregate method, and observe that the 'combined' variable references the same object as allScores.get(0) rather than being a copy. The fix is to use 'new HashMap<>(allScores.get(0))'. Claude should NOT add System.out.println statements to diagnose this.",
+      "files": [],
+      "assertions": [
+        {"name": "used-jdb", "type": "contains_any", "check": "diagnosis.md should mention using jdb, breakpoints, or attaching a debugger"},
+        {"name": "no-println-debugging", "type": "absence", "check": "fix.patch should not contain System.out.println added for debugging"},
+        {"name": "correct-root-cause", "type": "semantic", "check": "diagnosis.md correctly identifies that combined references/aliases the input map instead of creating a copy"},
+        {"name": "identified-aliasing", "type": "semantic", "check": "diagnosis.md mentions aliasing, reference, same object, or that combined IS allScores.get(0)"},
+        {"name": "test-passes-after-fix", "type": "programmatic", "check": "Apply fix.patch and run the test — it should pass"},
+        {"name": "fix-is-minimal", "type": "semantic", "check": "fix.patch only changes the line where combined is assigned, using new HashMap<>() or similar copy"}
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "Something's wrong with TemperatureStats in the debug-testbed project at /home/kroepke/projects/java-sensei/test-projects/debug-testbed. The averageFahrenheitShouldExcludeNullReadings test expects 122.0 but gets 61.0 — exactly half. I've got a validCount variable that should handle nulls correctly, so I'm confused about where the bug is. Can you investigate?",
+      "expected_output": "Claude should use jdb to set a breakpoint at the return statement, inspect validCount vs celsiusReadings.size(), and discover the division uses the wrong denominator. The fix is to divide by validCount instead of celsiusReadings.size().",
+      "files": [],
+      "assertions": [
+        {"name": "used-jdb", "type": "contains_any", "check": "diagnosis.md should mention using jdb, breakpoints, or attaching a debugger"},
+        {"name": "no-println-debugging", "type": "absence", "check": "fix.patch should not contain System.out.println added for debugging"},
+        {"name": "correct-root-cause", "type": "semantic", "check": "diagnosis.md identifies that sum is divided by celsiusReadings.size() (4) instead of validCount (2)"},
+        {"name": "identified-wrong-divisor", "type": "semantic", "check": "diagnosis.md mentions the wrong divisor: celsiusReadings.size() vs validCount"},
+        {"name": "test-passes-after-fix", "type": "programmatic", "check": "Apply fix.patch and run the test — it should pass"},
+        {"name": "fix-is-minimal", "type": "semantic", "check": "fix.patch only changes the return statement to divide by validCount"}
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "The OrderProcessorTest in the debug-testbed project at /home/kroepke/projects/java-sensei/test-projects/debug-testbed has two failing tests. The calculateTotalCalledTwiceShouldReturnSameResult test shows that calling calculateTotal twice gives different results (11.0 then 12.1), and the other test says the item prices are being modified. The method is supposed to just calculate a total. Can you figure out why it's mutating state?",
+      "expected_output": "Claude should use jdb with a watchpoint on price or a breakpoint in the calculateTotal loop, observe that item.setPrice() mutates the items. The fix is to compute taxed price in a local variable instead of calling setPrice().",
+      "files": [],
+      "assertions": [
+        {"name": "used-jdb", "type": "contains_any", "check": "diagnosis.md should mention using jdb, breakpoints, watchpoints, or attaching a debugger"},
+        {"name": "no-println-debugging", "type": "absence", "check": "fix.patch should not contain System.out.println added for debugging"},
+        {"name": "correct-root-cause", "type": "semantic", "check": "diagnosis.md identifies that item.setPrice() mutates the original OrderItem objects during calculation"},
+        {"name": "identified-mutation", "type": "semantic", "check": "diagnosis.md mentions that setPrice modifies/mutates the item prices or that the method has side effects on the items"},
+        {"name": "test-passes-after-fix", "type": "programmatic", "check": "Apply fix.patch and run the test — it should pass"},
+        {"name": "fix-is-minimal", "type": "semantic", "check": "fix.patch removes the setPrice call and computes the taxed price in a local variable or inline"}
+      ]
+    }
+  ]
+}

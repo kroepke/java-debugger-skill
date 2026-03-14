@@ -1,0 +1,601 @@
+///usr/bin/env java --source 21 "$0" "$@"; exit $?
+// ^ shebang trick: this file can be run as ./DebugInspector.java args...
+
+import com.sun.jdi.*;
+import com.sun.jdi.connect.*;
+import com.sun.jdi.event.*;
+import com.sun.jdi.request.*;
+import java.io.*;
+import java.net.*;
+import java.util.*;
+import java.util.stream.*;
+
+/**
+ * JDI-based debugging tool for non-interactive state inspection.
+ *
+ * Modes:
+ *   --maven-project <dir>   Start Maven surefire in debug mode, attach, inspect, return results
+ *   --attach                Attach to an already-running JVM (requires --port)
+ *
+ * Required:
+ *   --test <class#method>   Test to run (Maven mode) or just context (attach mode)
+ *   --break <class:line>    Breakpoint location (repeatable)
+ *
+ * Options:
+ *   --watch <class.field>   Watch field access/modification (repeatable)
+ *   --eval <expr>           Evaluate expression at breakpoint (repeatable).
+ *                           Supports: variable names, var.field, var.method()
+ *   --catch <exception>     Break when exception is thrown
+ *   --no-locals             Skip dumping local variables (they're shown by default)
+ *   --port <port>           Debug port (default: 5005)
+ *   --timeout <seconds>     Max time to wait for results (default: 30)
+ *   --max-depth <n>         Max depth for object inspection (default: 2)
+ *   --max-elements <n>      Max collection elements to show (default: 10)
+ *
+ * Output: JSON array of breakpoint/watchpoint hits with local variables and evaluations.
+ */
+public class DebugInspector {
+
+    // Config
+    private String mode = "attach";
+    private String projectDir = ".";
+    private String testSelector = "";
+    private int port = 5005;
+    private int timeoutSecs = 30;
+    private boolean showLocals = true;
+    private int maxDepth = 2;
+    private int maxElements = 10;
+    private final List<String[]> breakpoints = new ArrayList<>();  // [className, line]
+    private final List<String[]> watchpoints = new ArrayList<>();  // [className, fieldName]
+    private final List<String> evalExprs = new ArrayList<>();
+    private final List<String> catchExceptions = new ArrayList<>();
+
+    // Runtime state
+    private Process buildProcess;
+    private VirtualMachine vm;
+    private final List<Map<String, Object>> hits = new ArrayList<>();
+
+    public static void main(String[] args) {
+        DebugInspector inspector = new DebugInspector();
+        try {
+            inspector.parseArgs(args);
+            inspector.run();
+        } catch (Exception e) {
+            System.err.println("{\"error\": \"" + escapeJson(e.getMessage()) + "\"}");
+            System.exit(1);
+        }
+    }
+
+    private void parseArgs(String[] args) {
+        for (int i = 0; i < args.length; i++) {
+            switch (args[i]) {
+                case "--maven-project" -> { mode = "maven"; projectDir = args[++i]; }
+                case "--gradle-project" -> { mode = "gradle"; projectDir = args[++i]; }
+                case "--attach" -> mode = "attach";
+                case "--test" -> testSelector = args[++i];
+                case "--port" -> port = Integer.parseInt(args[++i]);
+                case "--timeout" -> timeoutSecs = Integer.parseInt(args[++i]);
+                case "--no-locals" -> showLocals = false;
+                case "--max-depth" -> maxDepth = Integer.parseInt(args[++i]);
+                case "--max-elements" -> maxElements = Integer.parseInt(args[++i]);
+                case "--break" -> {
+                    String spec = args[++i];
+                    int colon = spec.lastIndexOf(':');
+                    breakpoints.add(new String[]{spec.substring(0, colon), spec.substring(colon + 1)});
+                }
+                case "--watch" -> {
+                    String spec = args[++i];
+                    int dot = spec.lastIndexOf('.');
+                    watchpoints.add(new String[]{spec.substring(0, dot), spec.substring(dot + 1)});
+                }
+                case "--eval" -> evalExprs.add(args[++i]);
+                case "--catch" -> catchExceptions.add(args[++i]);
+                case "--help", "-h" -> { printUsage(); System.exit(0); }
+                default -> System.err.println("Unknown option: " + args[i]);
+            }
+        }
+        if (breakpoints.isEmpty() && watchpoints.isEmpty() && catchExceptions.isEmpty()) {
+            System.err.println("Error: at least one --break, --watch, or --catch is required");
+            System.exit(1);
+        }
+    }
+
+    private void run() throws Exception {
+        try {
+            if ("maven".equals(mode)) {
+                startMavenDebug();
+            } else if ("gradle".equals(mode)) {
+                startGradleDebug();
+            }
+            waitForPort();
+            attachToVm();
+            configureEventRequests();
+            processEvents();
+        } finally {
+            cleanup();
+        }
+        printJsonOutput();
+    }
+
+    // ── Build tool integration ──────────────────────────────────────────
+
+    private void startMavenDebug() throws Exception {
+        String jdwpArg = "-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=localhost:" + port;
+        List<String> cmd = List.of(
+            "mvn", "-q",
+            "-Dmaven.surefire.debug=" + jdwpArg,
+            "-Dsurefire.timeout=0",
+            "-Dtest=" + testSelector,
+            "test"
+        );
+        startBuildProcess(cmd);
+    }
+
+    private void startGradleDebug() throws Exception {
+        // Gradle's --debug-jvm always uses port 5005, so we configure via system prop
+        List<String> cmd = List.of(
+            "gradle", "-q",
+            "test", "--debug-jvm",
+            "--tests", testSelector.replace('#', '.')
+        );
+        startBuildProcess(cmd);
+    }
+
+    private void startBuildProcess(List<String> cmd) throws Exception {
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.directory(new File(projectDir));
+        pb.redirectErrorStream(true);
+        buildProcess = pb.start();
+
+        // Drain output in background to prevent blocking
+        Thread drainer = new Thread(() -> {
+            try (var r = new BufferedReader(new InputStreamReader(buildProcess.getInputStream()))) {
+                while (r.readLine() != null) {}
+            } catch (IOException ignored) {}
+        });
+        drainer.setDaemon(true);
+        drainer.start();
+    }
+
+    private void waitForPort() throws Exception {
+        long deadline = System.currentTimeMillis() + timeoutSecs * 1000L;
+        while (System.currentTimeMillis() < deadline) {
+            try (Socket s = new Socket()) {
+                s.connect(new InetSocketAddress("localhost", port), 200);
+                Thread.sleep(200); // Brief pause for JVM to be fully ready
+                return;
+            } catch (IOException e) {
+                Thread.sleep(300);
+            }
+        }
+        throw new RuntimeException("Timeout waiting for debug port " + port + " after " + timeoutSecs + "s");
+    }
+
+    // ── JDI attach ─────────────────────────────────────────────────────
+
+    private void attachToVm() throws Exception {
+        AttachingConnector connector = Bootstrap.virtualMachineManager()
+            .attachingConnectors().stream()
+            .filter(c -> c.name().equals("com.sun.jdi.SocketAttach"))
+            .findFirst()
+            .orElseThrow(() -> new RuntimeException("SocketAttach connector not found"));
+
+        Map<String, Connector.Argument> connArgs = connector.defaultArguments();
+        connArgs.get("hostname").setValue("localhost");
+        connArgs.get("port").setValue(String.valueOf(port));
+        vm = connector.attach(connArgs);
+    }
+
+    // ── Event request setup ────────────────────────────────────────────
+
+    private void configureEventRequests() throws Exception {
+        EventRequestManager erm = vm.eventRequestManager();
+
+        // Collect all class names that need ClassPrepareRequest
+        Set<String> neededClasses = new HashSet<>();
+        for (String[] bp : breakpoints) neededClasses.add(bp[0]);
+        for (String[] wp : watchpoints) neededClasses.add(wp[0]);
+
+        for (String className : neededClasses) {
+            List<ReferenceType> loaded = vm.classesByName(className);
+            if (!loaded.isEmpty()) {
+                installRequestsForClass(className, loaded.get(0));
+            } else {
+                ClassPrepareRequest cpr = erm.createClassPrepareRequest();
+                cpr.addClassFilter(className);
+                cpr.enable();
+            }
+        }
+
+        for (String exClass : catchExceptions) {
+            List<ReferenceType> types = vm.classesByName(exClass);
+            ExceptionRequest er = erm.createExceptionRequest(
+                types.isEmpty() ? null : types.get(0), true, true);
+            er.enable();
+        }
+    }
+
+    private void installRequestsForClass(String className, ReferenceType refType) {
+        EventRequestManager erm = vm.eventRequestManager();
+
+        for (String[] bp : breakpoints) {
+            if (bp[0].equals(className)) {
+                try {
+                    int line = Integer.parseInt(bp[1]);
+                    List<Location> locs = refType.locationsOfLine(line);
+                    if (!locs.isEmpty()) {
+                        erm.createBreakpointRequest(locs.get(0)).enable();
+                    } else {
+                        System.err.println("Warning: no code at " + className + ":" + line);
+                    }
+                } catch (AbsentInformationException e) {
+                    System.err.println("Warning: no debug info for " + className + " (compile with -g)");
+                }
+            }
+        }
+
+        for (String[] wp : watchpoints) {
+            if (wp[0].equals(className)) {
+                Field field = refType.fieldByName(wp[1]);
+                if (field != null) {
+                    erm.createModificationWatchpointRequest(field).enable();
+                    erm.createAccessWatchpointRequest(field).enable();
+                } else {
+                    System.err.println("Warning: field " + wp[1] + " not found in " + className);
+                }
+            }
+        }
+    }
+
+    // ── Event loop ─────────────────────────────────────────────────────
+
+    private void processEvents() throws Exception {
+        vm.resume();
+        long deadline = System.currentTimeMillis() + timeoutSecs * 1000L;
+
+        while (System.currentTimeMillis() < deadline) {
+            EventSet eventSet = vm.eventQueue().remove(500);
+            if (eventSet == null) {
+                // Check if build process died
+                if (buildProcess != null && !buildProcess.isAlive()) return;
+                continue;
+            }
+
+            for (Event event : eventSet) {
+                if (event instanceof ClassPrepareEvent cpe) {
+                    installRequestsForClass(cpe.referenceType().name(), cpe.referenceType());
+                } else if (event instanceof BreakpointEvent bpe) {
+                    hits.add(captureBreakpointState(bpe.location(), bpe.thread()));
+                } else if (event instanceof ModificationWatchpointEvent mwe) {
+                    Map<String, Object> state = captureBreakpointState(mwe.location(), mwe.thread());
+                    state.put("event", "field_modification");
+                    state.put("field", mwe.field().declaringType().name() + "." + mwe.field().name());
+                    state.put("oldValue", formatValue(mwe.valueCurrent(), mwe.thread(), 0));
+                    state.put("newValue", formatValue(mwe.valueToBe(), mwe.thread(), 0));
+                    hits.add(state);
+                } else if (event instanceof AccessWatchpointEvent awe) {
+                    Map<String, Object> state = captureBreakpointState(awe.location(), awe.thread());
+                    state.put("event", "field_access");
+                    state.put("field", awe.field().declaringType().name() + "." + awe.field().name());
+                    state.put("value", formatValue(awe.valueCurrent(), awe.thread(), 0));
+                    hits.add(state);
+                } else if (event instanceof ExceptionEvent exe) {
+                    Map<String, Object> state = captureBreakpointState(exe.location(), exe.thread());
+                    state.put("event", "exception");
+                    state.put("exceptionType", exe.exception().type().name());
+                    try {
+                        state.put("message", invokeToString(exe.exception(), exe.thread()));
+                    } catch (Exception e) { state.put("message", "unavailable"); }
+                    hits.add(state);
+                } else if (event instanceof VMDeathEvent || event instanceof VMDisconnectEvent) {
+                    return;
+                }
+            }
+
+            try { vm.resume(); } catch (VMDisconnectedException e) { return; }
+        }
+    }
+
+    // ── State capture ──────────────────────────────────────────────────
+
+    private Map<String, Object> captureBreakpointState(Location loc, ThreadReference thread) throws Exception {
+        Map<String, Object> state = new LinkedHashMap<>();
+        state.put("location", loc.declaringType().name() + ":" + loc.lineNumber());
+        state.put("method", loc.method().name());
+
+        // Stack trace (compact) — no method invocations, safe to do first
+        try {
+            List<String> stack = thread.frames().stream()
+                .map(f -> f.location().declaringType().name() + "." +
+                           f.location().method().name() + ":" +
+                           f.location().lineNumber())
+                .collect(Collectors.toList());
+            state.put("stack", stack);
+        } catch (IncompatibleThreadStateException e) {
+            state.put("stack", List.of("unavailable"));
+        }
+
+        // Local variables — collect ALL raw values first (no method invocations),
+        // then format them. This avoids frame invalidation from toString() calls.
+        if (showLocals) {
+            try {
+                StackFrame frame = thread.frame(0);
+                List<LocalVariable> vars = frame.visibleVariables();
+                Map<LocalVariable, Value> rawValues = frame.getValues(vars);
+
+                // Now format — safe even if method invocations invalidate the frame
+                Map<String, Object> locals = new LinkedHashMap<>();
+                for (LocalVariable var : vars) {
+                    Value val = rawValues.get(var);
+                    try {
+                        locals.put(var.name(), formatValue(val, thread, 0));
+                    } catch (Exception e) {
+                        locals.put(var.name(), "<error: " + e.getMessage() + ">");
+                    }
+                }
+                state.put("locals", locals);
+            } catch (AbsentInformationException e) {
+                state.put("locals_error", "compile with -g flag for local variable info");
+            } catch (IncompatibleThreadStateException e) {
+                state.put("locals_error", "thread state incompatible");
+            }
+        }
+
+        // Evaluate expressions — re-acquire frame for each since method invocations
+        // may invalidate the previous frame reference
+        if (!evalExprs.isEmpty()) {
+            Map<String, Object> evals = new LinkedHashMap<>();
+            for (String expr : evalExprs) {
+                try {
+                    StackFrame frame = thread.frame(0);
+                    evals.put(expr, evaluateExpr(expr, frame, thread));
+                } catch (Exception e) {
+                    evals.put(expr, "ERROR: " + e.getMessage());
+                }
+            }
+            state.put("eval", evals);
+        }
+
+        return state;
+    }
+
+    // ── Value formatting ───────────────────────────────────────────────
+
+    private Object formatValue(Value val, ThreadReference thread, int depth) {
+        if (val == null) return "null";
+        if (val instanceof BooleanValue v) return v.value();
+        if (val instanceof ByteValue v) return v.value();
+        if (val instanceof CharValue v) return String.valueOf(v.value());
+        if (val instanceof ShortValue v) return v.value();
+        if (val instanceof IntegerValue v) return v.value();
+        if (val instanceof LongValue v) return v.value();
+        if (val instanceof FloatValue v) return v.value();
+        if (val instanceof DoubleValue v) return v.value();
+        if (val instanceof StringReference v) return v.value();
+        if (val instanceof ArrayReference arr) {
+            if (depth >= maxDepth) return arr.type().name() + "[" + arr.length() + "]";
+            List<Object> items = new ArrayList<>();
+            int n = Math.min(arr.length(), maxElements);
+            for (int i = 0; i < n; i++) items.add(formatValue(arr.getValue(i), thread, depth + 1));
+            if (arr.length() > maxElements) items.add("...(" + arr.length() + " total)");
+            return items;
+        }
+        if (val instanceof ObjectReference obj) {
+            Map<String, Object> result = new LinkedHashMap<>();
+            result.put("type", obj.referenceType().name());
+            result.put("id", obj.uniqueID());
+            if (depth >= maxDepth) return result;
+
+            // For known types, try toString() (safe for immutable types)
+            String typeName = obj.referenceType().name();
+            boolean safeToString = typeName.startsWith("java.lang.") ||
+                                   typeName.startsWith("java.math.") ||
+                                   typeName.equals("java.util.UUID");
+            if (safeToString) {
+                try {
+                    result.put("value", invokeToString(obj, thread));
+                } catch (Exception e) {
+                    result.put("value", "<unavailable>");
+                }
+                return result;
+            }
+
+            // For other objects, show fields (no method invocations needed)
+            if (depth < maxDepth) {
+                Map<String, Object> fields = new LinkedHashMap<>();
+                int fieldCount = 0;
+                for (Field f : obj.referenceType().visibleFields()) {
+                    if (!f.isStatic() && fieldCount < maxElements) {
+                        try {
+                            fields.put(f.name(), formatValue(obj.getValue(f), thread, depth + 1));
+                        } catch (Exception e) {
+                            fields.put(f.name(), "<error>");
+                        }
+                        fieldCount++;
+                    }
+                }
+                if (!fields.isEmpty()) result.put("fields", fields);
+            }
+            return result;
+        }
+        return val.toString();
+    }
+
+    // ── Expression evaluation ──────────────────────────────────────────
+
+    private Object evaluateExpr(String expr, StackFrame frame, ThreadReference thread) throws Exception {
+        // Handle reference equality: "a == b"
+        if (expr.contains("==")) {
+            String[] parts = expr.split("==");
+            Object left = resolveRef(parts[0].trim(), frame, thread);
+            Object right = resolveRef(parts[1].trim(), frame, thread);
+            if (left instanceof ObjectReference lo && right instanceof ObjectReference ro) {
+                return lo.uniqueID() == ro.uniqueID();
+            }
+            return Objects.equals(left, right);
+        }
+        // Resolve and format
+        return resolveAndFormat(expr.trim(), frame, thread);
+    }
+
+    private Object resolveRef(String expr, StackFrame frame, ThreadReference thread) throws Exception {
+        String[] parts = expr.split("\\.");
+        Value current = null;
+
+        // First part: local variable or 'this'
+        if ("this".equals(parts[0])) {
+            current = frame.thisObject();
+        } else {
+            try {
+                LocalVariable var = frame.visibleVariableByName(parts[0]);
+                if (var != null) current = frame.getValue(var);
+            } catch (AbsentInformationException e) {
+                throw new RuntimeException("No debug info available");
+            }
+        }
+
+        // Navigate dot path
+        for (int i = 1; i < parts.length && current instanceof ObjectReference obj; i++) {
+            String member = parts[i];
+            if (member.endsWith("()")) {
+                // Method call
+                String methodName = member.substring(0, member.length() - 2);
+                current = invokeMethod(obj, methodName, thread);
+            } else {
+                // Field access
+                Field f = obj.referenceType().fieldByName(member);
+                if (f != null) {
+                    current = obj.getValue(f);
+                } else {
+                    throw new RuntimeException("Field '" + member + "' not found on " + obj.referenceType().name());
+                }
+            }
+        }
+        return current;
+    }
+
+    private Object resolveAndFormat(String expr, StackFrame frame, ThreadReference thread) throws Exception {
+        Object ref = resolveRef(expr, frame, thread);
+        if (ref instanceof Value v) return formatValue(v, thread, 0);
+        return ref;
+    }
+
+    // ── JDI method invocation helpers ──────────────────────────────────
+
+    private String invokeToString(ObjectReference obj, ThreadReference thread) throws Exception {
+        Method m = obj.referenceType().methodsByName("toString", "()Ljava/lang/String;").get(0);
+        StringReference result = (StringReference) obj.invokeMethod(
+            thread, m, Collections.emptyList(), ObjectReference.INVOKE_SINGLE_THREADED);
+        return result.value();
+    }
+
+    private Value invokeMethod(ObjectReference obj, String name, ThreadReference thread) throws Exception {
+        List<Method> methods = obj.referenceType().methodsByName(name);
+        // Find a no-arg method
+        Method m = methods.stream()
+            .filter(method -> method.argumentTypeNames().isEmpty())
+            .findFirst()
+            .orElseThrow(() -> new RuntimeException("No no-arg method '" + name + "' on " + obj.referenceType().name()));
+        return obj.invokeMethod(thread, m, Collections.emptyList(), ObjectReference.INVOKE_SINGLE_THREADED);
+    }
+
+    // ── Cleanup ────────────────────────────────────────────────────────
+
+    private void cleanup() {
+        try { if (vm != null) vm.dispose(); } catch (Exception ignored) {}
+        if (buildProcess != null) {
+            buildProcess.destroyForcibly();
+            try { buildProcess.waitFor(); } catch (InterruptedException ignored) {}
+        }
+    }
+
+    // ── JSON output ────────────────────────────────────────────────────
+
+    private void printJsonOutput() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("[\n");
+        for (int i = 0; i < hits.size(); i++) {
+            if (i > 0) sb.append(",\n");
+            toJson(hits.get(i), sb, 1);
+        }
+        sb.append("\n]");
+        System.out.println(sb);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void toJson(Object obj, StringBuilder sb, int indent) {
+        if (obj == null) { sb.append("null"); return; }
+        if (obj instanceof Boolean b) { sb.append(b); return; }
+        if (obj instanceof Number n) { sb.append(n); return; }
+        if (obj instanceof String s) { sb.append('"').append(escapeJson(s)).append('"'); return; }
+        if (obj instanceof Map<?,?> map) {
+            sb.append("{\n");
+            int j = 0;
+            for (var entry : ((Map<String, Object>) map).entrySet()) {
+                if (j++ > 0) sb.append(",\n");
+                sb.append("  ".repeat(indent + 1)).append('"').append(escapeJson(entry.getKey())).append("\": ");
+                toJson(entry.getValue(), sb, indent + 1);
+            }
+            sb.append('\n').append("  ".repeat(indent)).append('}');
+            return;
+        }
+        if (obj instanceof List<?> list) {
+            if (list.isEmpty()) { sb.append("[]"); return; }
+            // Short lists of primitives on one line
+            boolean simple = list.stream().allMatch(e -> e instanceof String || e instanceof Number || e instanceof Boolean);
+            if (simple && list.size() <= 5) {
+                sb.append('[');
+                for (int i = 0; i < list.size(); i++) {
+                    if (i > 0) sb.append(", ");
+                    toJson(list.get(i), sb, indent);
+                }
+                sb.append(']');
+                return;
+            }
+            sb.append("[\n");
+            for (int i = 0; i < list.size(); i++) {
+                if (i > 0) sb.append(",\n");
+                sb.append("  ".repeat(indent + 1));
+                toJson(list.get(i), sb, indent + 1);
+            }
+            sb.append('\n').append("  ".repeat(indent)).append(']');
+            return;
+        }
+        sb.append('"').append(escapeJson(obj.toString())).append('"');
+    }
+
+    private static String escapeJson(String s) {
+        if (s == null) return "null";
+        return s.replace("\\", "\\\\").replace("\"", "\\\"")
+                .replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t");
+    }
+
+    private void printUsage() {
+        System.out.println("""
+            DebugInspector - JDI-based non-interactive Java debugger
+
+            Usage:
+              java DebugInspector.java --maven-project <dir> --test <class#method> --break <class:line> [options]
+              java DebugInspector.java --attach --port <port> --break <class:line> [options]
+
+            Modes:
+              --maven-project <dir>   Start Maven test in debug mode, attach, inspect
+              --gradle-project <dir>  Start Gradle test in debug mode, attach, inspect
+              --attach                Attach to already-running JVM
+
+            Required:
+              --break <class:line>    Set breakpoint (repeatable)
+
+            Options:
+              --test <class#method>   Test to run (required for maven/gradle mode)
+              --watch <class.field>   Watch field access/modification (repeatable)
+              --eval <expr>           Evaluate: varname, var.field, var.method(), a == b
+              --catch <exception>     Break on exception type
+              --no-locals             Don't dump local variables
+              --port <port>           Debug port (default: 5005)
+              --timeout <seconds>     Timeout (default: 30)
+              --max-depth <n>         Object inspection depth (default: 2)
+              --max-elements <n>      Max collection elements (default: 10)
+            """);
+    }
+}
