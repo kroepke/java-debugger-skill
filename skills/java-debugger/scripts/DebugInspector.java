@@ -70,6 +70,7 @@ public class DebugInspector {
     private Process buildProcess;
     private VirtualMachine vm;
     private final List<Map<String, Object>> hits = new ArrayList<>();
+    private final Map<String, Integer> hitCounts = new LinkedHashMap<>();
     private boolean eventLoopTimedOut = false;
     private boolean hitLimitReached = false;
 
@@ -331,32 +332,54 @@ public class DebugInspector {
                 if (event instanceof ClassPrepareEvent cpe) {
                     installRequestsForClass(cpe.referenceType().name(), cpe.referenceType());
                 } else if (event instanceof BreakpointEvent bpe) {
-                    hits.add(captureBreakpointState(bpe.location(), bpe.thread()));
-                    checkHitLimit();
+                    if (countOnly) {
+                        String key = bpe.location().declaringType().name() + ":" + bpe.location().lineNumber()
+                            + " " + bpe.location().method().name() + "()";
+                        hitCounts.merge(key, 1, Integer::sum);
+                    } else {
+                        hits.add(captureBreakpointState(bpe.location(), bpe.thread()));
+                        checkHitLimit();
+                    }
                 } else if (event instanceof ModificationWatchpointEvent mwe) {
-                    Map<String, Object> state = captureBreakpointState(mwe.location(), mwe.thread());
-                    state.put("event", "field_modification");
-                    state.put("field", mwe.field().declaringType().name() + "." + mwe.field().name());
-                    state.put("oldValue", formatValue(mwe.valueCurrent(), mwe.thread(), 0));
-                    state.put("newValue", formatValue(mwe.valueToBe(), mwe.thread(), 0));
-                    hits.add(state);
-                    checkHitLimit();
+                    if (countOnly) {
+                        String key = mwe.field().declaringType().name() + "." + mwe.field().name() + " (modification)";
+                        hitCounts.merge(key, 1, Integer::sum);
+                    } else {
+                        Map<String, Object> state = captureBreakpointState(mwe.location(), mwe.thread());
+                        state.put("event", "field_modification");
+                        state.put("field", mwe.field().declaringType().name() + "." + mwe.field().name());
+                        state.put("oldValue", formatValue(mwe.valueCurrent(), mwe.thread(), 0));
+                        state.put("newValue", formatValue(mwe.valueToBe(), mwe.thread(), 0));
+                        hits.add(state);
+                        checkHitLimit();
+                    }
                 } else if (event instanceof AccessWatchpointEvent awe) {
-                    Map<String, Object> state = captureBreakpointState(awe.location(), awe.thread());
-                    state.put("event", "field_access");
-                    state.put("field", awe.field().declaringType().name() + "." + awe.field().name());
-                    state.put("value", formatValue(awe.valueCurrent(), awe.thread(), 0));
-                    hits.add(state);
-                    checkHitLimit();
+                    if (countOnly) {
+                        String key = awe.field().declaringType().name() + "." + awe.field().name() + " (access)";
+                        hitCounts.merge(key, 1, Integer::sum);
+                    } else {
+                        Map<String, Object> state = captureBreakpointState(awe.location(), awe.thread());
+                        state.put("event", "field_access");
+                        state.put("field", awe.field().declaringType().name() + "." + awe.field().name());
+                        state.put("value", formatValue(awe.valueCurrent(), awe.thread(), 0));
+                        hits.add(state);
+                        checkHitLimit();
+                    }
                 } else if (event instanceof ExceptionEvent exe) {
-                    Map<String, Object> state = captureBreakpointState(exe.location(), exe.thread());
-                    state.put("event", "exception");
-                    state.put("exceptionType", exe.exception().type().name());
-                    try {
-                        state.put("message", invokeToString(exe.exception(), exe.thread()));
-                    } catch (Exception e) { state.put("message", "unavailable"); }
-                    hits.add(state);
-                    checkHitLimit();
+                    if (countOnly) {
+                        String key = exe.exception().type().name() + " at " + exe.location().declaringType().name()
+                            + ":" + exe.location().lineNumber();
+                        hitCounts.merge(key, 1, Integer::sum);
+                    } else {
+                        Map<String, Object> state = captureBreakpointState(exe.location(), exe.thread());
+                        state.put("event", "exception");
+                        state.put("exceptionType", exe.exception().type().name());
+                        try {
+                            state.put("message", invokeToString(exe.exception(), exe.thread()));
+                        } catch (Exception e) { state.put("message", "unavailable"); }
+                        hits.add(state);
+                        checkHitLimit();
+                    }
                 } else if (event instanceof VMDeathEvent || event instanceof VMDisconnectEvent) {
                     return;
                 }
@@ -599,11 +622,21 @@ public class DebugInspector {
     // ── JSON output ────────────────────────────────────────────────────
 
     private void printOutput() {
+        if (countOnly) {
+            printCountOutput();
+            return;
+        }
         if (hits.isEmpty()) return;
         switch (format) {
             case "compact" -> printCompactOutput();
             case "eval" -> printEvalOutput();
             case "json" -> printJsonOutput();
+        }
+    }
+
+    private void printCountOutput() {
+        for (var entry : hitCounts.entrySet()) {
+            System.out.println(entry.getKey() + " \u2014 " + entry.getValue() + " hits");
         }
     }
 
