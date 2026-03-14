@@ -201,7 +201,22 @@ public class DebugInspector {
                 Thread.sleep(300);
             }
         }
-        throw new TimeoutException("Timeout waiting for debug port " + port + " after " + timeoutSecs + "s");
+        String hint = "";
+        if ("maven".equals(mode) && isReactorPom()) {
+            hint = " — if this is a multi-module project, point --maven-project at the submodule containing the test class";
+        }
+        throw new TimeoutException("Timeout waiting for debug port " + port + " after " + timeoutSecs + "s" + hint);
+    }
+
+    private boolean isReactorPom() {
+        try {
+            File pom = new File(projectDir, "pom.xml");
+            if (!pom.exists()) return false;
+            String content = new String(java.nio.file.Files.readAllBytes(pom.toPath()));
+            return content.contains("<modules>");
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     // ── JDI attach ─────────────────────────────────────────────────────
