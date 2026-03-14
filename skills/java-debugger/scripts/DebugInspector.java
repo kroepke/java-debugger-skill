@@ -556,18 +556,97 @@ public class DebugInspector {
     // ── Expression evaluation ──────────────────────────────────────────
 
     private Object evaluateExpr(String expr, StackFrame frame, ThreadReference thread) throws Exception {
-        // Handle reference equality: "a == b"
-        if (expr.contains("==")) {
-            String[] parts = expr.split("==");
-            Object left = resolveRef(parts[0].trim(), frame, thread);
-            Object right = resolveRef(parts[1].trim(), frame, thread);
-            if (left instanceof ObjectReference lo && right instanceof ObjectReference ro) {
-                return lo.uniqueID() == ro.uniqueID();
+        String[] operators = {">=", "<=", "!=", "==", ">", "<"};
+        for (String op : operators) {
+            int idx = expr.indexOf(op);
+            if (idx > 0) {
+                return evaluateCondition(expr, frame, thread);
             }
-            return Objects.equals(left, right);
         }
-        // Resolve and format
         return resolveAndFormat(expr.trim(), frame, thread);
+    }
+
+    private Object resolveConditionSide(String expr, StackFrame frame, ThreadReference thread) throws Exception {
+        String trimmed = expr.trim();
+        if ("null".equals(trimmed)) return null;
+        if ("true".equals(trimmed)) return Boolean.TRUE;
+        if ("false".equals(trimmed)) return Boolean.FALSE;
+        if (trimmed.startsWith("\"") && trimmed.endsWith("\"")) return trimmed.substring(1, trimmed.length() - 1);
+        try { return Long.parseLong(trimmed); } catch (NumberFormatException ignored) {}
+        try { return Double.parseDouble(trimmed); } catch (NumberFormatException ignored) {}
+        return resolveRef(trimmed, frame, thread);
+    }
+
+    private boolean evaluateCondition(String condition, StackFrame frame, ThreadReference thread) throws Exception {
+        String[] operators = {">=", "<=", "!=", "==", ">", "<"};
+        String op = null;
+        int opIdx = -1;
+        for (String candidate : operators) {
+            int idx = condition.indexOf(candidate);
+            if (idx > 0) {
+                op = candidate;
+                opIdx = idx;
+                break;
+            }
+        }
+
+        if (op == null) {
+            Object result = resolveRef(condition.trim(), frame, thread);
+            if (result instanceof BooleanValue bv) return bv.value();
+            if (result instanceof Boolean b) return b;
+            return result != null;
+        }
+
+        String leftExpr = condition.substring(0, opIdx).trim();
+        String rightExpr = condition.substring(opIdx + op.length()).trim();
+
+        Object left = resolveConditionSide(leftExpr, frame, thread);
+        Object right = resolveConditionSide(rightExpr, frame, thread);
+
+        left = unwrapJdiValue(left);
+        right = unwrapJdiValue(right);
+
+        return compareValues(left, right, op);
+    }
+
+    private Object unwrapJdiValue(Object val) {
+        if (val instanceof IntegerValue v) return (long) v.value();
+        if (val instanceof LongValue v) return v.value();
+        if (val instanceof ShortValue v) return (long) v.value();
+        if (val instanceof ByteValue v) return (long) v.value();
+        if (val instanceof FloatValue v) return v.value();
+        if (val instanceof DoubleValue v) return v.value();
+        if (val instanceof BooleanValue v) return v.value();
+        if (val instanceof CharValue v) return (long) v.value();
+        if (val instanceof StringReference v) return v.value();
+        return val;
+    }
+
+    private boolean compareValues(Object left, Object right, String op) {
+        if ("==".equals(op)) {
+            if (left == null && right == null) return true;
+            if (left == null || right == null) return false;
+            if (left instanceof ObjectReference lo && right instanceof ObjectReference ro)
+                return lo.uniqueID() == ro.uniqueID();
+            return left.equals(right);
+        }
+        if ("!=".equals(op)) return !compareValues(left, right, "==");
+
+        if (left instanceof Number ln && right instanceof Number rn) {
+            double ld = ln.doubleValue();
+            double rd = rn.doubleValue();
+            return switch (op) {
+                case ">" -> ld > rd;
+                case "<" -> ld < rd;
+                case ">=" -> ld >= rd;
+                case "<=" -> ld <= rd;
+                default -> false;
+            };
+        }
+
+        throw new RuntimeException("Cannot compare " + left + " " + op + " " + right
+            + " (types: " + (left == null ? "null" : left.getClass().getSimpleName())
+            + ", " + (right == null ? "null" : right.getClass().getSimpleName()) + ")");
     }
 
     private Object resolveRef(String expr, StackFrame frame, ThreadReference thread) throws Exception {
