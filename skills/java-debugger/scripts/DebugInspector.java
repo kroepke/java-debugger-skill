@@ -1001,19 +1001,30 @@ public class DebugInspector {
               --gradle-project <dir>  Start Gradle test in debug mode, attach, inspect
               --attach                Attach to already-running JVM
 
-            Required:
-              --break <class:line>    Set breakpoint (repeatable)
+            Required (at least one):
+              --break <class:line>       Set breakpoint (repeatable)
+              --break-if <class:line> <condition>  Conditional breakpoint (repeatable)
 
             Options:
               --test <class#method>   Test to run (required for maven/gradle mode)
               --watch <class.field>   Watch field access/modification (repeatable)
-              --eval <expr>           Evaluate: varname, var.field, var.method(), a == b
+              --eval <expr>           Evaluate expression at breakpoint (repeatable)
               --catch <exception>     Break on exception type
               --no-locals             Don't dump local variables
-              --port <port>           Debug port (default: 5005)
+              --port <port>           Debug port (default: 5005, always override this)
               --timeout <seconds>     Timeout (default: 30)
               --max-depth <n>         Object inspection depth (default: 2)
               --max-elements <n>      Max collection elements (default: 10)
+              --format <mode>         Output format: compact (default), eval, json
+              --stack-depth <n>       Max stack frames after filtering (default: 10, json only)
+              --stack-full            Show all stack frames (disable framework filtering)
+              --max-hits <n>          Max breakpoint hits to capture (default: 50)
+              --count-only            Count hits per location, no state capture
+
+            Exit codes:
+              0  Success
+              1  Error (bad args, connection failure)
+              2  Timeout (with partial results if any were captured)
             """);
     }
 }
