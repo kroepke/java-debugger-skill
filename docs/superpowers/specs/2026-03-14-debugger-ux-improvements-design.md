@@ -33,6 +33,16 @@ HIT com.example.CharClassBuilder:42 build() | classCount=1, representative=97 | 
 
 One line per breakpoint hit. Pipe-separated sections: location+method, locals (if enabled), eval results. Easy for Claude to scan without JSON parsing.
 
+**Compact format for other event types:**
+
+```
+WATCH com.example.Foo:58 setPrice() | field: price | old=10.0, new=11.0
+ACCESS com.example.Foo:72 getPrice() | field: price | value=11.0
+EXCEPTION com.example.Foo:33 parse() | java.lang.NumberFormatException: For input string: "abc"
+```
+
+Each event type uses a distinct prefix (`HIT`, `WATCH`, `ACCESS`, `EXCEPTION`) for easy filtering.
+
 **Eval format (JSONL):**
 
 ```json
@@ -41,6 +51,14 @@ One line per breakpoint hit. Pipe-separated sections: location+method, locals (i
 ```
 
 One JSON object per line. No wrapping array. Useful when Claude needs structured data but only cares about eval expressions. Includes locals if `--no-locals` is not set.
+
+To avoid key collisions between locals and eval expressions, the eval format uses two top-level keys:
+
+```json
+{"locals": {"classCount": 257, "representative": 55296}, "eval": {"nfa.lookSetAny().containsWord()": true}}
+```
+
+When `--no-locals` is set, the `"locals"` key is omitted. When no `--eval` expressions are provided, the `"eval"` key is omitted.
 
 **JSON format (unchanged):**
 
@@ -55,10 +73,12 @@ Filtered package prefixes (hardcoded):
 - `org.apache.maven`
 - `org.apache.surefire`
 - `org.gradle`
+- `worker.org.gradle`
 - `sun.reflect`
 - `java.lang.reflect`
 - `jdk.internal`
 - `org.testng`
+- `org.assertj`
 
 **`--stack-depth N`** (default: 10) — hard cap on remaining frames after filtering.
 
@@ -78,6 +98,8 @@ Stack traces are only included in `json` format. Compact and eval formats omit t
 
 Current behavior sends error JSON to stdout and exits 0 on timeout. This breaks piping and confuses Claude.
 
+**Timeout with partial results:** When the event loop deadline is exceeded but some breakpoint hits were already captured, emit the partial results to stdout (they're still useful) and exit with code 2. A stderr message clarifies: `"Warning: timeout after Ns — partial results (M hits captured)"`. When the port is unreachable (no hits possible), emit nothing to stdout, error to stderr, exit 2.
+
 ### 4. Hit Limiting (`--max-hits N`)
 
 Default: 50. Stop capturing state after N breakpoint hits. When the limit is reached, emit to stderr:
@@ -86,13 +108,13 @@ Default: 50. Stop capturing state after N breakpoint hits. When the limit is rea
 Warning: hit limit reached (50), use --max-hits to increase
 ```
 
-Then resume the VM without further captures and let the test complete normally. This prevents output explosion in hot loops.
+When the limit is reached, **disable all breakpoint requests** (remove them from the JDI event request manager) so the VM runs at full speed without suspend/resume overhead per hit. This is important because `--max-hits` is most useful in exactly the hot-loop scenario where per-hit overhead would be worst.
 
 Does **not** apply in `--count-only` mode (counting is cheap).
 
 ### 5. Count-Only Mode (`--count-only`)
 
-No state capture, no locals, no evals. Just count hits per breakpoint location. Output:
+No state capture, no locals, no evals. Just count hits per breakpoint location. If `--eval` or `--watch` are also specified, they are silently ignored (no warning — the intent is clear). Output:
 
 ```
 com.example.Foo:42 build() — 347 hits
@@ -126,6 +148,8 @@ This is a diagnostic hint, not auto-detection. Auto-detection (scanning submodul
 
 Evaluate a condition at the JDI level before capturing state. If the condition is falsy, skip the hit silently.
 
+**`--break-if` implicitly creates a breakpoint** — no separate `--break` needed for the same location. If both `--break "Foo:42"` and `--break-if "Foo:42" "x > 5"` are specified, a single JDI BreakpointRequest is created; the condition is checked, and if false, state is still captured (because the unconditional `--break` also targets that line). In practice, combining both on the same line is unusual — SKILL.md will not suggest it.
+
 **Supported condition forms:**
 
 | Form | Example |
@@ -142,7 +166,7 @@ Evaluate a condition at the JDI level before capturing state. If the condition i
 3. Right side: parse as literal (integer, long, double, `null`, `true`/`false`, quoted string) or resolve as expression
 4. Compare using JDI value types
 
-**Error handling:** If condition parsing or evaluation fails, treat as non-match (skip hit) and emit a one-time stderr warning:
+**Error handling:** If the very first condition evaluation fails, emit a stderr warning and **continue trying** on subsequent hits (the variable may not be in scope yet, or the first hit may be on a different code path). If all condition evaluations fail (zero hits captured by the end), emit a summary warning to stderr: `"Warning: condition never matched — 0 of N hits passed, last error: <reason>"`. This ensures Claude notices when a typo in the condition silently filters everything.
 
 ```
 Warning: condition evaluation failed at ClassName:42: <reason>
@@ -188,6 +212,16 @@ Use --max-hits N if you expect many hits but only need a sample.
 - **Narrowing with count-only first:** If unsure how many times a breakpoint fires, use `--count-only` first. If >100 hits, add `--break-if` or `--max-hits` before capturing state.
 - **Conditional breakpoints for hot paths:** When debugging in a loop or frequently-called method, use `--break-if` to capture only interesting iterations.
 - **Multi-module Maven:** Always point `--maven-project` at the submodule containing the test, not the reactor root.
+
+### 10. Implementation Notes
+
+**Expression evaluation unification:** The existing `evaluateExpr` method handles `==` for reference equality in `--eval` expressions. The `--break-if` condition parser adds `>`, `<`, `>=`, `<=`, `!=` and literal parsing. These should be unified into a single `evaluateCondition` method that both `--eval` (when the expression contains an operator) and `--break-if` use. The existing `resolveRef` and `resolveAndFormat` methods remain unchanged — they handle the value resolution side. The new code is the comparison layer on top.
+
+**Auto-advance limitation:** The N+1/N+2/N+3 heuristic works for method signatures but will not help with lambda bodies, which are compiled into synthetic methods in a different class. This is a known limitation — do not attempt to handle it.
+
+**Gradle multi-project builds:** The multi-module diagnostic (Section 7) applies to Maven only. Gradle's `--debug-jvm` and `--tests` flags work differently, and multi-project Gradle builds are less likely to produce the same "silent timeout" failure. Deferred.
+
+**Evals:** The existing `evals/evals.json` assertions check for semantic debugging quality (used debugger, found root cause, minimal fix), not output format. They are format-agnostic and do not need changes for the new default output format. However, new eval cases should be added for the new features (conditional breakpoints, count-only, format modes).
 
 ## Summary of New/Changed CLI Arguments
 
