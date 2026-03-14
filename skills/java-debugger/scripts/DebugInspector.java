@@ -49,6 +49,12 @@ public class DebugInspector {
     private final List<String[]> watchpoints = new ArrayList<>();  // [className, fieldName]
     private final List<String> evalExprs = new ArrayList<>();
     private final List<String> catchExceptions = new ArrayList<>();
+    private String format = "compact";          // compact, eval, json
+    private int stackDepth = 10;
+    private boolean stackFull = false;
+    private int maxHits = 50;
+    private boolean countOnly = false;
+    private final List<String[]> conditionalBreakpoints = new ArrayList<>(); // [className, line, condition]
 
     // Runtime state
     private Process buildProcess;
@@ -90,12 +96,27 @@ public class DebugInspector {
                 }
                 case "--eval" -> evalExprs.add(args[++i]);
                 case "--catch" -> catchExceptions.add(args[++i]);
+                case "--format" -> format = args[++i];
+                case "--stack-depth" -> stackDepth = Integer.parseInt(args[++i]);
+                case "--stack-full" -> stackFull = true;
+                case "--max-hits" -> maxHits = Integer.parseInt(args[++i]);
+                case "--count-only" -> countOnly = true;
+                case "--break-if" -> {
+                    String spec = args[++i];
+                    String cond = args[++i];
+                    int colon = spec.lastIndexOf(':');
+                    conditionalBreakpoints.add(new String[]{spec.substring(0, colon), spec.substring(colon + 1), cond});
+                }
                 case "--help", "-h" -> { printUsage(); System.exit(0); }
                 default -> System.err.println("Unknown option: " + args[i]);
             }
         }
-        if (breakpoints.isEmpty() && watchpoints.isEmpty() && catchExceptions.isEmpty()) {
-            System.err.println("Error: at least one --break, --watch, or --catch is required");
+        if (breakpoints.isEmpty() && watchpoints.isEmpty() && catchExceptions.isEmpty() && conditionalBreakpoints.isEmpty()) {
+            System.err.println("Error: at least one --break, --break-if, --watch, or --catch is required");
+            System.exit(1);
+        }
+        if (!format.equals("compact") && !format.equals("eval") && !format.equals("json")) {
+            System.err.println("Error: --format must be one of: compact, eval, json");
             System.exit(1);
         }
     }
