@@ -602,8 +602,36 @@ public class DebugInspector {
         System.out.println(sb);
     }
 
+    @SuppressWarnings("unchecked")
     private void printEvalOutput() {
-        // Placeholder — implemented in Task 6
+        for (Map<String, Object> hit : hits) {
+            Map<String, Object> line = new LinkedHashMap<>();
+            line.put("location", hit.get("location"));
+
+            Map<String, Object> locals = (Map<String, Object>) hit.get("locals");
+            if (locals != null && !locals.isEmpty()) {
+                line.put("locals", locals);
+            }
+            Map<String, Object> evals = (Map<String, Object>) hit.get("eval");
+            if (evals != null && !evals.isEmpty()) {
+                line.put("eval", evals);
+            }
+
+            String event = (String) hit.get("event");
+            if (event != null) {
+                line.put("event", event);
+                if (hit.containsKey("field")) line.put("field", hit.get("field"));
+                if (hit.containsKey("oldValue")) line.put("oldValue", hit.get("oldValue"));
+                if (hit.containsKey("newValue")) line.put("newValue", hit.get("newValue"));
+                if (hit.containsKey("value")) line.put("value", hit.get("value"));
+                if (hit.containsKey("exceptionType")) line.put("exceptionType", hit.get("exceptionType"));
+                if (hit.containsKey("message")) line.put("message", hit.get("message"));
+            }
+
+            StringBuilder sb = new StringBuilder();
+            toJsonInline(line, sb);
+            System.out.println(sb);
+        }
     }
 
     private void printCompactOutput() {
@@ -711,6 +739,35 @@ public class DebugInspector {
                 toJson(list.get(i), sb, indent + 1);
             }
             sb.append('\n').append("  ".repeat(indent)).append(']');
+            return;
+        }
+        sb.append('"').append(escapeJson(obj.toString())).append('"');
+    }
+
+    @SuppressWarnings("unchecked")
+    private void toJsonInline(Object obj, StringBuilder sb) {
+        if (obj == null) { sb.append("null"); return; }
+        if (obj instanceof Boolean b) { sb.append(b); return; }
+        if (obj instanceof Number n) { sb.append(n); return; }
+        if (obj instanceof String s) { sb.append('"').append(escapeJson(s)).append('"'); return; }
+        if (obj instanceof Map<?,?> map) {
+            sb.append('{');
+            int j = 0;
+            for (var entry : ((Map<String, Object>) map).entrySet()) {
+                if (j++ > 0) sb.append(',');
+                sb.append('"').append(escapeJson(entry.getKey())).append("\":");
+                toJsonInline(entry.getValue(), sb);
+            }
+            sb.append('}');
+            return;
+        }
+        if (obj instanceof List<?> list) {
+            sb.append('[');
+            for (int i = 0; i < list.size(); i++) {
+                if (i > 0) sb.append(',');
+                toJsonInline(list.get(i), sb);
+            }
+            sb.append(']');
             return;
         }
         sb.append('"').append(escapeJson(obj.toString())).append('"');
