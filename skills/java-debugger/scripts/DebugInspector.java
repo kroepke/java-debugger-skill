@@ -71,6 +71,18 @@ public class DebugInspector {
     private VirtualMachine vm;
     private final List<Map<String, Object>> hits = new ArrayList<>();
     private boolean eventLoopTimedOut = false;
+    private boolean hitLimitReached = false;
+
+    private void checkHitLimit() {
+        if (!countOnly && hits.size() >= maxHits && !hitLimitReached) {
+            hitLimitReached = true;
+            System.err.println("Warning: hit limit reached (" + maxHits + "), use --max-hits to increase");
+            EventRequestManager erm = vm.eventRequestManager();
+            erm.breakpointRequests().forEach(erm::deleteEventRequest);
+            erm.accessWatchpointRequests().forEach(erm::deleteEventRequest);
+            erm.modificationWatchpointRequests().forEach(erm::deleteEventRequest);
+        }
+    }
 
     public static void main(String[] args) {
         DebugInspector inspector = new DebugInspector();
@@ -320,6 +332,7 @@ public class DebugInspector {
                     installRequestsForClass(cpe.referenceType().name(), cpe.referenceType());
                 } else if (event instanceof BreakpointEvent bpe) {
                     hits.add(captureBreakpointState(bpe.location(), bpe.thread()));
+                    checkHitLimit();
                 } else if (event instanceof ModificationWatchpointEvent mwe) {
                     Map<String, Object> state = captureBreakpointState(mwe.location(), mwe.thread());
                     state.put("event", "field_modification");
@@ -327,12 +340,14 @@ public class DebugInspector {
                     state.put("oldValue", formatValue(mwe.valueCurrent(), mwe.thread(), 0));
                     state.put("newValue", formatValue(mwe.valueToBe(), mwe.thread(), 0));
                     hits.add(state);
+                    checkHitLimit();
                 } else if (event instanceof AccessWatchpointEvent awe) {
                     Map<String, Object> state = captureBreakpointState(awe.location(), awe.thread());
                     state.put("event", "field_access");
                     state.put("field", awe.field().declaringType().name() + "." + awe.field().name());
                     state.put("value", formatValue(awe.valueCurrent(), awe.thread(), 0));
                     hits.add(state);
+                    checkHitLimit();
                 } else if (event instanceof ExceptionEvent exe) {
                     Map<String, Object> state = captureBreakpointState(exe.location(), exe.thread());
                     state.put("event", "exception");
@@ -341,6 +356,7 @@ public class DebugInspector {
                         state.put("message", invokeToString(exe.exception(), exe.thread()));
                     } catch (Exception e) { state.put("message", "unavailable"); }
                     hits.add(state);
+                    checkHitLimit();
                 } else if (event instanceof VMDeathEvent || event instanceof VMDisconnectEvent) {
                     return;
                 }
