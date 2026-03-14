@@ -73,6 +73,9 @@ public class DebugInspector {
     private final Map<String, Integer> hitCounts = new LinkedHashMap<>();
     private boolean eventLoopTimedOut = false;
     private boolean hitLimitReached = false;
+    private int conditionTotal = 0;
+    private int conditionPassed = 0;
+    private String lastConditionError = null;
 
     private void checkHitLimit() {
         if (!countOnly && hits.size() >= maxHits && !hitLimitReached) {
@@ -161,6 +164,10 @@ public class DebugInspector {
             processEvents();
         } finally {
             cleanup();
+        }
+        if (conditionTotal > 0 && conditionPassed == 0) {
+            System.err.println("Warning: condition never matched — 0 of " + conditionTotal
+                + " hits passed, last error: " + (lastConditionError != null ? lastConditionError : "condition was false"));
         }
         printOutput();
         if (eventLoopTimedOut) {
@@ -336,6 +343,33 @@ public class DebugInspector {
         }
     }
 
+    private String getConditionForLocation(Location loc) {
+        String className = loc.declaringType().name();
+        int line = loc.lineNumber();
+        for (String[] cbp : conditionalBreakpoints) {
+            if (cbp[0].equals(className)) {
+                int targetLine = Integer.parseInt(cbp[1]);
+                if (line >= targetLine && line <= targetLine + 3) {
+                    return cbp[2];
+                }
+            }
+        }
+        return null;
+    }
+
+    private boolean hasUnconditionalBreakpoint(Location loc) {
+        String className = loc.declaringType().name();
+        for (String[] bp : breakpoints) {
+            if (bp[0].equals(className)) {
+                int targetLine = Integer.parseInt(bp[1]);
+                if (loc.lineNumber() >= targetLine && loc.lineNumber() <= targetLine + 3) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     // ── Event loop ─────────────────────────────────────────────────────
 
     private void processEvents() throws Exception {
@@ -354,13 +388,38 @@ public class DebugInspector {
                 if (event instanceof ClassPrepareEvent cpe) {
                     installRequestsForClass(cpe.referenceType().name(), cpe.referenceType());
                 } else if (event instanceof BreakpointEvent bpe) {
-                    if (countOnly) {
-                        String key = bpe.location().declaringType().name() + ":" + bpe.location().lineNumber()
-                            + " " + bpe.location().method().name() + "()";
-                        hitCounts.merge(key, 1, Integer::sum);
-                    } else {
-                        hits.add(captureBreakpointState(bpe.location(), bpe.thread()));
-                        checkHitLimit();
+                    String condition = getConditionForLocation(bpe.location());
+                    boolean capture = true;
+
+                    if (condition != null) {
+                        conditionTotal++;
+                        try {
+                            StackFrame frame = bpe.thread().frame(0);
+                            capture = evaluateCondition(condition, frame, bpe.thread());
+                            if (capture) conditionPassed++;
+                        } catch (Exception e) {
+                            lastConditionError = e.getMessage();
+                            capture = false;
+                            if (conditionTotal == 1) {
+                                System.err.println("Warning: condition evaluation failed at "
+                                    + bpe.location().declaringType().name() + ":" + bpe.location().lineNumber()
+                                    + ": " + e.getMessage());
+                            }
+                        }
+                        if (!capture && hasUnconditionalBreakpoint(bpe.location())) {
+                            capture = true;
+                        }
+                    }
+
+                    if (capture) {
+                        if (countOnly) {
+                            String key = bpe.location().declaringType().name() + ":" + bpe.location().lineNumber()
+                                + " " + bpe.location().method().name() + "()";
+                            hitCounts.merge(key, 1, Integer::sum);
+                        } else {
+                            hits.add(captureBreakpointState(bpe.location(), bpe.thread()));
+                            checkHitLimit();
+                        }
                     }
                 } else if (event instanceof ModificationWatchpointEvent mwe) {
                     if (countOnly) {
