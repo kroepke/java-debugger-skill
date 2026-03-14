@@ -36,6 +36,10 @@ import java.util.stream.*;
  */
 public class DebugInspector {
 
+    private static class TimeoutException extends RuntimeException {
+        TimeoutException(String msg) { super(msg); }
+    }
+
     // Config
     private String mode = "attach";
     private String projectDir = ".";
@@ -60,14 +64,18 @@ public class DebugInspector {
     private Process buildProcess;
     private VirtualMachine vm;
     private final List<Map<String, Object>> hits = new ArrayList<>();
+    private boolean eventLoopTimedOut = false;
 
     public static void main(String[] args) {
         DebugInspector inspector = new DebugInspector();
         try {
             inspector.parseArgs(args);
             inspector.run();
+        } catch (TimeoutException e) {
+            System.err.println("Error: " + e.getMessage());
+            System.exit(2);
         } catch (Exception e) {
-            System.err.println("{\"error\": \"" + escapeJson(e.getMessage()) + "\"}");
+            System.err.println("Error: " + e.getMessage());
             System.exit(1);
         }
     }
@@ -135,7 +143,11 @@ public class DebugInspector {
         } finally {
             cleanup();
         }
-        printJsonOutput();
+        printOutput();
+        if (eventLoopTimedOut) {
+            System.err.println("Warning: timeout after " + timeoutSecs + "s — partial results (" + hits.size() + " hits captured)");
+            System.exit(2);
+        }
     }
 
     // ── Build tool integration ──────────────────────────────────────────
@@ -189,7 +201,7 @@ public class DebugInspector {
                 Thread.sleep(300);
             }
         }
-        throw new RuntimeException("Timeout waiting for debug port " + port + " after " + timeoutSecs + "s");
+        throw new TimeoutException("Timeout waiting for debug port " + port + " after " + timeoutSecs + "s");
     }
 
     // ── JDI attach ─────────────────────────────────────────────────────
@@ -315,6 +327,7 @@ public class DebugInspector {
 
             try { vm.resume(); } catch (VMDisconnectedException e) { return; }
         }
+        eventLoopTimedOut = true;
     }
 
     // ── State capture ──────────────────────────────────────────────────
@@ -532,7 +545,7 @@ public class DebugInspector {
 
     // ── JSON output ────────────────────────────────────────────────────
 
-    private void printJsonOutput() {
+    private void printOutput() {
         StringBuilder sb = new StringBuilder();
         sb.append("[\n");
         for (int i = 0; i < hits.size(); i++) {
