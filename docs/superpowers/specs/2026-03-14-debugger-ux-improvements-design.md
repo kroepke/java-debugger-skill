@@ -232,7 +232,7 @@ Use --max-hits N if you expect many hits but only need a sample.
 | `--stack-full` | flag | off | Disable framework stack filtering |
 | `--max-hits <N>` | int | 50 | Max breakpoint hits to capture |
 | `--count-only` | flag | off | Count hits only, no state capture |
-| `--break-if <loc> <cond>` | string pair | — | Conditional breakpoint |
+| `--break-if <loc> <cond>` | string pair (repeatable) | — | Conditional breakpoint |
 
 ## Files Modified
 
