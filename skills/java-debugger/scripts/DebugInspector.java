@@ -583,6 +583,15 @@ public class DebugInspector {
     // ── JSON output ────────────────────────────────────────────────────
 
     private void printOutput() {
+        if (hits.isEmpty()) return;
+        switch (format) {
+            case "compact" -> printCompactOutput();
+            case "eval" -> printEvalOutput();
+            case "json" -> printJsonOutput();
+        }
+    }
+
+    private void printJsonOutput() {
         StringBuilder sb = new StringBuilder();
         sb.append("[\n");
         for (int i = 0; i < hits.size(); i++) {
@@ -591,6 +600,78 @@ public class DebugInspector {
         }
         sb.append("\n]");
         System.out.println(sb);
+    }
+
+    private void printEvalOutput() {
+        // Placeholder — implemented in Task 6
+    }
+
+    private void printCompactOutput() {
+        for (Map<String, Object> hit : hits) {
+            StringBuilder sb = new StringBuilder();
+            String event = (String) hit.get("event");
+            String location = (String) hit.get("location");
+            String method = (String) hit.get("method");
+
+            if ("field_modification".equals(event)) {
+                sb.append("WATCH ").append(location).append(' ').append(method).append("()");
+                sb.append(" | field: ").append(shortFieldName((String) hit.get("field")));
+                sb.append(" | old=").append(formatCompactValue(hit.get("oldValue")));
+                sb.append(", new=").append(formatCompactValue(hit.get("newValue")));
+            } else if ("field_access".equals(event)) {
+                sb.append("ACCESS ").append(location).append(' ').append(method).append("()");
+                sb.append(" | field: ").append(shortFieldName((String) hit.get("field")));
+                sb.append(" | value=").append(formatCompactValue(hit.get("value")));
+            } else if ("exception".equals(event)) {
+                sb.append("EXCEPTION ").append(location).append(' ').append(method).append("()");
+                sb.append(" | ").append(hit.get("exceptionType")).append(": ").append(hit.get("message"));
+            } else {
+                sb.append("HIT ").append(location).append(' ').append(method).append("()");
+                @SuppressWarnings("unchecked")
+                Map<String, Object> locals = (Map<String, Object>) hit.get("locals");
+                if (locals != null && !locals.isEmpty()) {
+                    sb.append(" | ");
+                    int count = 0;
+                    for (var entry : locals.entrySet()) {
+                        if (count++ > 0) sb.append(", ");
+                        sb.append(entry.getKey()).append('=').append(formatCompactValue(entry.getValue()));
+                    }
+                }
+                @SuppressWarnings("unchecked")
+                Map<String, Object> evals = (Map<String, Object>) hit.get("eval");
+                if (evals != null && !evals.isEmpty()) {
+                    sb.append(" | eval: ");
+                    int count = 0;
+                    for (var entry : evals.entrySet()) {
+                        if (count++ > 0) sb.append(", ");
+                        sb.append(entry.getKey()).append('=').append(formatCompactValue(entry.getValue()));
+                    }
+                }
+            }
+            System.out.println(sb);
+        }
+    }
+
+    private String shortFieldName(String fqField) {
+        if (fqField == null) return "?";
+        int dot = fqField.lastIndexOf('.');
+        return dot >= 0 ? fqField.substring(dot + 1) : fqField;
+    }
+
+    @SuppressWarnings("unchecked")
+    private String formatCompactValue(Object val) {
+        if (val == null) return "null";
+        if (val instanceof String s) return "\"" + s + "\"";
+        if (val instanceof Number || val instanceof Boolean) return val.toString();
+        if (val instanceof Map<?,?> map) {
+            Object type = ((Map<String, Object>) map).get("type");
+            Object value = ((Map<String, Object>) map).get("value");
+            if (value != null) return String.valueOf(value);
+            if (type != null) return "<" + type + ">";
+            return "{...}";
+        }
+        if (val instanceof List<?> list) return "[" + list.size() + " items]";
+        return val.toString();
     }
 
     @SuppressWarnings("unchecked")
