@@ -262,6 +262,7 @@ public class DebugInspector {
         Set<String> neededClasses = new HashSet<>();
         for (String[] bp : breakpoints) neededClasses.add(bp[0]);
         for (String[] wp : watchpoints) neededClasses.add(wp[0]);
+        for (String[] cbp : conditionalBreakpoints) neededClasses.add(cbp[0]);
 
         for (String className : neededClasses) {
             List<ReferenceType> loaded = vm.classesByName(className);
@@ -282,22 +283,43 @@ public class DebugInspector {
         }
     }
 
+    private void installBreakpointAtLine(String className, int line, ReferenceType refType, EventRequestManager erm) {
+        try {
+            List<Location> locs = refType.locationsOfLine(line);
+            if (!locs.isEmpty()) {
+                erm.createBreakpointRequest(locs.get(0)).enable();
+            } else {
+                boolean found = false;
+                for (int offset = 1; offset <= 3 && !found; offset++) {
+                    List<Location> altLocs = refType.locationsOfLine(line + offset);
+                    if (!altLocs.isEmpty()) {
+                        erm.createBreakpointRequest(altLocs.get(0)).enable();
+                        System.err.println("Note: no code at " + className + ":" + line
+                            + ", breakpoint set at " + className + ":" + (line + offset));
+                        found = true;
+                    }
+                }
+                if (!found) {
+                    System.err.println("Warning: no code at " + className + ":" + line + " (or next 3 lines)");
+                }
+            }
+        } catch (AbsentInformationException e) {
+            System.err.println("Warning: no debug info for " + className + " (compile with -g)");
+        }
+    }
+
     private void installRequestsForClass(String className, ReferenceType refType) {
         EventRequestManager erm = vm.eventRequestManager();
 
         for (String[] bp : breakpoints) {
             if (bp[0].equals(className)) {
-                try {
-                    int line = Integer.parseInt(bp[1]);
-                    List<Location> locs = refType.locationsOfLine(line);
-                    if (!locs.isEmpty()) {
-                        erm.createBreakpointRequest(locs.get(0)).enable();
-                    } else {
-                        System.err.println("Warning: no code at " + className + ":" + line);
-                    }
-                } catch (AbsentInformationException e) {
-                    System.err.println("Warning: no debug info for " + className + " (compile with -g)");
-                }
+                installBreakpointAtLine(className, Integer.parseInt(bp[1]), refType, erm);
+            }
+        }
+
+        for (String[] cbp : conditionalBreakpoints) {
+            if (cbp[0].equals(className)) {
+                installBreakpointAtLine(className, Integer.parseInt(cbp[1]), refType, erm);
             }
         }
 
