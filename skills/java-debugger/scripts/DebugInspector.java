@@ -68,6 +68,7 @@ public class DebugInspector {
 
     // Runtime state
     private Process buildProcess;
+    private final LinkedList<String> buildOutputTail = new LinkedList<>();
     private VirtualMachine vm;
     private final List<Map<String, Object>> hits = new ArrayList<>();
     private final Map<String, Integer> hitCounts = new LinkedHashMap<>();
@@ -180,8 +181,14 @@ public class DebugInspector {
 
     private void startMavenDebug() throws Exception {
         String jdwpArg = "-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=localhost:" + port;
+        // Prefer Maven wrapper (mvnw) if present in project dir
+        String mvnCmd = "mvn";
+        File mvnw = new File(projectDir, "mvnw");
+        if (mvnw.exists() && mvnw.canExecute()) {
+            mvnCmd = mvnw.getAbsolutePath();
+        }
         List<String> cmd = List.of(
-            "mvn", "-q",
+            mvnCmd, "-q",
             "-Dmaven.surefire.debug=" + jdwpArg,
             "-Dsurefire.timeout=0",
             "-Dtest=" + testSelector,
@@ -191,9 +198,14 @@ public class DebugInspector {
     }
 
     private void startGradleDebug() throws Exception {
-        // Gradle's --debug-jvm always uses port 5005, so we configure via system prop
+        // Prefer Gradle wrapper (gradlew) if present in project dir
+        String gradleCmd = "gradle";
+        File gradlew = new File(projectDir, "gradlew");
+        if (gradlew.exists() && gradlew.canExecute()) {
+            gradleCmd = gradlew.getAbsolutePath();
+        }
         List<String> cmd = List.of(
-            "gradle", "-q",
+            gradleCmd, "-q",
             "test", "--debug-jvm",
             "--tests", testSelector.replace('#', '.')
         );
@@ -206,10 +218,16 @@ public class DebugInspector {
         pb.redirectErrorStream(true);
         buildProcess = pb.start();
 
-        // Drain output in background to prevent blocking
+        // Capture last 20 lines of output for diagnostics on failure
         Thread drainer = new Thread(() -> {
             try (var r = new BufferedReader(new InputStreamReader(buildProcess.getInputStream()))) {
-                while (r.readLine() != null) {}
+                String line;
+                while ((line = r.readLine()) != null) {
+                    synchronized (buildOutputTail) {
+                        if (buildOutputTail.size() >= 20) buildOutputTail.removeFirst();
+                        buildOutputTail.addLast(line);
+                    }
+                }
             } catch (IOException ignored) {}
         });
         drainer.setDaemon(true);
@@ -219,6 +237,13 @@ public class DebugInspector {
     private void waitForPort() throws Exception {
         long deadline = System.currentTimeMillis() + timeoutSecs * 1000L;
         while (System.currentTimeMillis() < deadline) {
+            // Fail fast if build process died
+            if (buildProcess != null && !buildProcess.isAlive()) {
+                int exitCode = buildProcess.exitValue();
+                String tail = getBuildOutputTail();
+                throw new RuntimeException("Build process exited with code " + exitCode
+                    + " before debug port opened" + (tail.isEmpty() ? "" : "\n" + tail));
+            }
             try (Socket s = new Socket()) {
                 s.connect(new InetSocketAddress("localhost", port), 200);
                 Thread.sleep(200); // Brief pause for JVM to be fully ready
@@ -231,7 +256,15 @@ public class DebugInspector {
         if ("maven".equals(mode) && isReactorPom()) {
             hint = " — if this is a multi-module project, point --maven-project at the submodule containing the test class";
         }
-        throw new TimeoutException("Timeout waiting for debug port " + port + " after " + timeoutSecs + "s" + hint);
+        String tail = getBuildOutputTail();
+        throw new TimeoutException("Timeout waiting for debug port " + port + " after " + timeoutSecs + "s" + hint
+            + (tail.isEmpty() ? "" : "\nBuild output (last lines):\n" + tail));
+    }
+
+    private String getBuildOutputTail() {
+        synchronized (buildOutputTail) {
+            return String.join("\n", buildOutputTail);
+        }
     }
 
     private boolean isReactorPom() {
